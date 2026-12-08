@@ -142,6 +142,32 @@ class VelodromeJournalService:
             recorded_at=recorded_at,
         )
 
+    def get_entry_by_id(self, entry_id: str) -> JournalEntryRecord | None:
+        """Fetch a single journal entry (the ranking voucher) by its request/entry id."""
+        conn = self.db.read_only()
+        try:
+            row = conn.execute(
+                """
+                SELECT seq, entry_id, config_hash, prev_hash, entry_hash, payload_json, recorded_at
+                FROM velodrome_journal_entries
+                WHERE entry_id = ?
+                """,
+                (entry_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return None
+        return JournalEntryRecord(
+            seq=int(row["seq"]),
+            entry_id=str(row["entry_id"]),
+            config_hash=str(row["config_hash"]),
+            prev_hash=str(row["prev_hash"]),
+            entry_hash=str(row["entry_hash"]),
+            payload=json.loads(str(row["payload_json"])),
+            recorded_at=str(row["recorded_at"]),
+        )
+
     def verify_chain(self, expected_config_hash: str | None = None) -> ChainVerificationReport:
         """Verify linkage and SHA-256 digests across every row in the decision ledger."""
         cfg = expected_config_hash or self.cache.active_config_hash

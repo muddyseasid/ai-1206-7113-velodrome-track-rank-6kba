@@ -18,6 +18,7 @@ from velodrome_track_rank.cadence_div_mixer import (
     CadenceDiversityMixerService,
     CadenceMixError,
 )
+from velodrome_track_rank.final_recommendation import FinalRecommendationBuilder
 from velodrome_track_rank.pace_rank_eval import (
     PaceRankEvalService,
     RankEvalError,
@@ -84,6 +85,7 @@ class VelodromeRankOrchestrator:
         self.ranker = BankSafetyRankerService()
         self.mixer = CadenceDiversityMixerService()
         self.reranker = PlankMaintRerankService()
+        self.final_builder = FinalRecommendationBuilder()
         self.journal = VelodromeJournalService(self.db)
         self.vault = TrackPolicyVaultService(
             db=self.db,
@@ -110,7 +112,8 @@ class VelodromeRankOrchestrator:
         return json.loads(seed_path.read_text(encoding="utf-8"))
 
     def rank_pipeline(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        """Run full ranking pipeline: prep -> Welford -> ranker -> diversity -> maint -> journal."""
+        """Run pipeline: prep -> Welford -> ranker -> half-open maint pre-filter ->
+        supply-aware quotas -> decay-aware sliding-window final selection -> journal voucher."""
         if not isinstance(payload, Mapping):
             raise OrchestratorRequestError("INVALID_JSON_OBJECT", "request body must be a JSON object")
 
@@ -186,36 +189,92 @@ class VelodromeRankOrchestrator:
             )
 
             top_k = int(payload.get("top_k", rider.top_k))
-            mix_plan = self.mixer.mix(
-                ranked_slots=rank_res.ranked_slots,
+            req_id = str(payload.get("request_id") or f"req-{uuid.uuid4().hex[:12]}")
+            window_size = int(active.policy.get("sliding_window_size", 3))
+            max_consecutive = int(active.policy.get("max_consecutive_same_group", 1))
+            decay_lambda = float(active.policy.get("proximity_decay_lambda", 0.08))
+            maint_buffer = int(active.policy.get("maint_buffer_minutes", 0))
+
+            # Stage 1 (mandatory ordering): every safety-eligible candidate is filtered
+            # through the strict half-open maintenance window BEFORE quotas are computed.
+            eligible_ranked = [slot for slot in rank_res.ranked_slots if slot.safety_eligible]
+            filter_items = [
+                BatchRerankItem(
+                    slot_id=slot.slot_id,
+                    pace_group=slot.pace_group,
+                    zone=slot.zone,
+                    start_min=slot.start_min,
+                    end_min=slot.end_min,
+                    lead_hours=slot.lead_hours,
+                    base_score=slot.calibrated_prob,
+                    valid_mask=True,
+                )
+                for slot in eligible_ranked
+            ]
+            maint_outcome = self.reranker.filter_items_by_maint(
+                filter_items,
+                maint_raw,
+                maint_buffer_minutes=maint_buffer,
+            )
+
+            safety_blocked = [slot.to_dict() for slot in rank_res.blocked_slots]
+            safety_blocked.extend(
+                slot.to_dict()
+                for slot in rank_res.ranked_slots
+                if not slot.safety_eligible
+            )
+
+            # Stage 2: quotas on filtered supply, proximity decay, and the final
+            # sliding-window-guaranteed order with deficit / overflow audit records.
+            final_rec = self.final_builder.build(
+                request_id=req_id,
+                config_hash=active.config_hash,
+                rider_id=rider.rider_id,
+                eligible_slots=eligible_ranked,
+                maint_outcome=maint_outcome,
                 pace_quotas=active.policy["pace_quotas"],
                 top_k=top_k,
-                sliding_window_size=int(active.policy.get("sliding_window_size", 3)),
-                max_consecutive_same_group=int(active.policy.get("max_consecutive_same_group", 1)),
+                sliding_window_size=window_size,
+                max_consecutive_same_group=max_consecutive,
+                decay_lambda=decay_lambda,
+                safety_blocked_slots=safety_blocked,
             )
 
-            req_id = str(payload.get("request_id") or f"req-{uuid.uuid4().hex[:12]}")
-            rerank_res = self.reranker.rerank_mixed_slots(
-                request_id=req_id,
-                mixed_items=mix_plan.items,
-                maint_windows=maint_raw,
-                decay_lambda=float(active.policy.get("proximity_decay_lambda", 0.08)),
-                config_hash=active.config_hash,
-                maint_buffer_minutes=int(active.policy.get("maint_buffer_minutes", 0)),
+            journal_payload = final_rec.to_journal_payload(
+                rider_id=rider.rider_id,
+                policy_version=active.version,
+                ood_rejected=rank_res.ood_rejected,
+                free_energy=rank_res.free_energy,
             )
-
             journal_entry = self.journal.append_decision(
                 entry_id=req_id,
                 config_hash=active.config_hash,
-                payload={
-                    "rider_id": rider.rider_id,
-                    "policy_version": active.version,
-                    "ood_rejected": rank_res.ood_rejected,
-                    "free_energy": round(rank_res.free_energy, 6),
-                    "kept_slot_ids": [s.slot_id for s in rerank_res.kept_slots],
-                    "excluded_count": len(rerank_res.excluded_slots),
-                },
+                payload=journal_payload,
             )
+
+            voucher = {
+                "seq": journal_entry.seq,
+                "entry_id": journal_entry.entry_id,
+                "entry_hash": journal_entry.entry_hash,
+                "prev_hash": journal_entry.prev_hash,
+                "config_hash": active.config_hash,
+            }
+            receipt = final_rec.to_receipt_dict(voucher=voucher)
+            mix_dict = final_rec.to_mix_plan().to_dict()
+            maint_dict = final_rec.to_maint_result().to_dict()
+            # Surface the reconciliation audit inside the legacy stage blocks as well so
+            # every consumer of diversity_mix / maint_rerank sees the same deficit and
+            # overflow accounting as the authoritative final_recommendation receipt.
+            audit_block = {
+                "final_order": list(final_rec.final_order),
+                "deficit_count": final_rec.deficit_count,
+                "overflow_count": final_rec.overflow_count,
+                "deficits": [item.to_dict() for item in final_rec.deficits],
+                "overflow_reasons": [item.to_dict() for item in final_rec.overflow_reasons],
+                "reconciliation_digest": final_rec.reconciliation_digest,
+            }
+            mix_dict.update(audit_block)
+            maint_dict.update(audit_block)
         except (
             RiderPrepValidationError,
             TelemetryValidationError,
@@ -237,8 +296,14 @@ class VelodromeRankOrchestrator:
             "config_hash": active.config_hash,
             "rider": rider.to_dict(),
             "ranking": rank_res.to_dict(),
-            "diversity_mix": mix_plan.to_dict(),
-            "maint_rerank": rerank_res.to_dict(),
+            "diversity_mix": mix_dict,
+            "maint_rerank": maint_dict,
+            "final_recommendation": final_rec.to_dict(),
+            "recommendation": final_rec.to_dict(),
+            "final_list": [item.to_dict() for item in final_rec.final_slots],
+            "reconciliation": final_rec.reconciliation_core(),
+            "receipt": receipt,
+            "voucher": voucher,
             "journal_entry": {
                 "seq": journal_entry.seq,
                 "entry_hash": journal_entry.entry_hash,
@@ -412,3 +477,56 @@ class VelodromeRankOrchestrator:
         active = self.vault.get_active_policy()
         report = self.journal.verify_chain(expected_config_hash=active.config_hash)
         return {"ok": report.valid, "journal_chain": report.to_dict()}
+
+    def reconcile_receipt(self, request_id: str) -> dict[str, Any]:
+        """Reconcile an API receipt against its hash-chained ranking voucher."""
+        if not isinstance(request_id, str) or not request_id.strip():
+            raise OrchestratorRequestError("MISSING_REQUEST_ID", "request_id is required")
+        entry = self.journal.get_entry_by_id(request_id.strip())
+        if entry is None:
+            raise OrchestratorRequestError(
+                "RECEIPT_NOT_FOUND", f"no journal voucher found for request_id={request_id}", status_code=404
+            )
+
+        active = self.vault.get_active_policy()
+        chain_report = self.journal.verify_chain(expected_config_hash=active.config_hash)
+        payload = entry.payload
+        core = payload.get("reconciliation")
+        stored_digest = str(payload.get("reconciliation_digest", ""))
+        recomputed_digest = ""
+        digest_match = False
+        if isinstance(core, Mapping):
+            from velodrome_track_rank.final_recommendation import compute_reconciliation_digest
+
+            recomputed_digest = compute_reconciliation_digest(core)
+            digest_match = recomputed_digest == stored_digest
+
+        receipt_order = payload.get("final_order", [])
+        core_order = core.get("final_order", []) if isinstance(core, Mapping) else []
+        order_match = list(receipt_order) == list(core_order)
+        mismatches: list[str] = []
+        if not digest_match:
+            mismatches.append("RECONCILIATION_DIGEST_MISMATCH")
+        if not order_match:
+            mismatches.append("FINAL_ORDER_MISMATCH")
+        if not chain_report.valid:
+            mismatches.append(f"HASH_CHAIN_INVALID:{chain_report.failure_reason}")
+
+        return {
+            "ok": not mismatches,
+            "request_id": request_id.strip(),
+            "reconciled": not mismatches,
+            "mismatches": mismatches,
+            "reconciliation_digest": stored_digest,
+            "recomputed_digest": recomputed_digest,
+            "receipt_core": dict(core) if isinstance(core, Mapping) else {},
+            "voucher": {
+                "seq": entry.seq,
+                "entry_id": entry.entry_id,
+                "config_hash": entry.config_hash,
+                "prev_hash": entry.prev_hash,
+                "entry_hash": entry.entry_hash,
+                "recorded_at": entry.recorded_at,
+            },
+            "journal_chain_valid": chain_report.valid,
+        }

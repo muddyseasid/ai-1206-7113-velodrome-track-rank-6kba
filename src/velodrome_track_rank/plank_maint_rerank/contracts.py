@@ -128,3 +128,29 @@ class MaintRerankResult:
             "kept_slots": [item.to_dict() for item in self.kept_slots],
             "excluded_slots": list(self.excluded_slots),
         }
+
+
+@dataclass(frozen=True)
+class MaintFilterOutcome:
+    """Result of the mandatory half-open maintenance pre-filter run before quota allocation."""
+
+    survivors: tuple[BatchRerankItem, ...]
+    excluded_slots: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+    windows: tuple[MaintWindow, ...] = field(default_factory=tuple)
+
+    @property
+    def survivor_ids(self) -> tuple[str, ...]:
+        return tuple(item.slot_id for item in self.survivors)
+
+    @property
+    def excluded_ids(self) -> tuple[str, ...]:
+        return tuple(str(row.get("slot_id", "")) for row in self.excluded_slots)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "survivor_count": len(self.survivors),
+            "excluded_count": len(self.excluded_slots),
+            "survivor_ids": list(self.survivor_ids),
+            "excluded_slots": list(self.excluded_slots),
+            "windows": [window.to_dict() for window in self.windows],
+        }

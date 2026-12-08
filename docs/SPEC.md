@@ -64,8 +64,21 @@ $$
 - 创世前置哈希为 64 个 `'0'`；第 $k$ 条记录摘要对规范化 JSON `{"config_hash", "entry_id", "payload", "prev_hash"}` 计算 SHA-256。
 - 文件导出通过同目录临时文件、`flush()`、`os.fsync()` 与 `os.replace()` 完成。
 
+### 2.5 修板先行终排、滑窗不可避免超限与回执对账
+
+精排接口 `POST /api/track/rank` 的终排装配严格按以下顺序执行：
+
+1. **半开维护窗先行过滤**：所有通过安全护栏的候选先按 §1.3 的有效半开窗（含 `maint_buffer_minutes` 外扩、按 `zone` 作用域）过滤；碰撞候选写入排除台账，原因形如 `MAINT_WINDOW_OVERLAP:<activity>` 并带 `window_id` 与原始/有效区间。被安全护栏拦截的候选进入 `safety_blocked_slots`。
+2. **存活供给配额**：以过滤后各组实际供给为输入，对 `min(top_k, 存活总数)` 执行 Hamilton 最大余额分配，再按供给上限裁剪并把缺额按配额权重降序再分配给有余量的组；结构化 `supply_shortfalls` 记录 `{pace_group, target_quota, available_supply, short}`，`target_quotas` 之和恒等于最终返回数（不超过 `top_k`）。
+3. **临近衰减得分**：`final_score = calibrated_prob · exp(-λ · max(0, lead_hours))`，组内按 `(-final_score, -raw_logit, slot_id)` 确定候选头。
+4. **滑窗严格优先终排**：逐位从各组当前最优剩余候选中选择；严格可行判据与 mixer 一致——候选组不得出现在最近 `sliding_window_size - 1` 个已选组中，且同组连续尾长小于 `max_consecutive_same_group`。选择优先级为：配额内严格候选 → 配额已满但有富余供给/未列配额组的严格候选（跨组补位）→ 配额内放宽候选 → 富余/未列配额放宽候选 → 无候选则终止。
+5. **补满与留空策略**：只要仍有存活候选就优先补满；若某一位不存在任何严格可行候选，则允许带原因补位并在 `overflow_reasons` 中记录 `reason_code="SLIDING_WINDOW_CAP_UNAVOIDABLE"`、位次、槽位、组、最近窗口组与 `strict_alternative_available=false`。只有存活候选耗尽导致 `returned_count < top_k` 时才产生 `deficits`，原因码为 `NO_SURVIVING_CANDIDATES_AFTER_MAINT_FILTER`（零存活）或 `SUPPLY_SHORTFALL_AFTER_MAINT_FILTER`（供给/配额不足），并带 `missing_count` 与 `first_unfilled_position`。因此终排中的每一处滑窗超限都必须是“无其他配速组可补位”的不可避免超限。
+6. **回执与凭证对账**：响应 `final_recommendation` / `receipt` 与日志凭证 payload 共享同一规范化对账核心 `reconciliation`（`request_id, config_hash, rider_id, requested_k, returned_count, final_order, final_groups, target_quotas, realized_counts, deficits, overflow_reasons, excluded_slot_ids`），其 SHA-256 摘要 `reconciliation_digest = "sha256:" + sha256(canonical_json(core))` 同时写入响应与 `velodrome_journal_entries.payload_json`；`GET /api/track/receipt?request_id=` 重算摘要并校验哈希链，返回 `reconciled` 与 `mismatches`。响应中的 `diversity_mix.items` 与 `maint_rerank.kept_slots` 的顺序必须与 `final_recommendation.final_order` 逐槽一致。
+
 ## 3. 错误码与状态桶约定
 
 - 请求参数或领域约束违例：HTTP `400`，返回 `{"ok": false, "error_code": "...", "message": "..."}`
 - 策略版本乐观锁冲突：HTTP `409`，`error_code = "STALE_POLICY_VERSION"`
+- 回执对账请求缺少 `request_id`：HTTP `400`，`error_code = "MISSING_REQUEST_ID"`；凭证不存在：HTTP `404`，`error_code = "RECEIPT_NOT_FOUND"`
+- 终排审计原因码（业务结果，不改变 HTTP `200`）：缺额 `NO_SURVIVING_CANDIDATES_AFTER_MAINT_FILTER` / `SUPPLY_SHORTFALL_AFTER_MAINT_FILTER` / `FINAL_CAPACITY_BOUND`；超限 `SLIDING_WINDOW_CAP_UNAVOIDABLE`；维护排除 `MAINT_WINDOW_OVERLAP:<activity>` / `INVALID_SLOT_INTERVAL`
 - 离线评测分桶状态：`VALID`、`EMPTY_RELEVANT_SET`、`ALL_NEGATIVE_BUCKET`、`EMPTY_PREDICTIONS`

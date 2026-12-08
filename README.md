@@ -13,6 +13,8 @@
 3. `bank_safety_ranker`：安全护栏过滤后执行局部极值平移 LogSumExp 与温度缩放 Softmax 精排（支持 `±500` 量级 logits 稳定计算），通过 Helmholtz 自由能与物理边界触发域外（OOD）拒识，结果缓存严格绑定 `config_hash`。
 4. `cadence_div_mixer`：基于滑动窗口限制 `sprint` / `pursuit` / `endurance` 连续同组刷屏，采用最大余额法（Hamilton 配额分配）保证各组配额之和严格守恒。
 5. `plank_maint_rerank`：采用严格半开区间 `[start_min, end_min)` 剔除木质斜板打磨/修补维护时段，应用场次临近指数衰减加权，并保证单条预约重排与混长短填充批推理结果严格一致（误差 `< 1e-6`）。
+   - 精排主链路（`POST /api/track/rank`）采用**修板窗先行**顺序：所有安全合格候选先经半开维护窗（含缓冲外扩）过滤，再以存活供给计算 Hamilton 可用配额；随后在临近衰减得分上执行滑窗严格优先的终排贪心——只要任一其他配速组存在满足窗口约束的补位候选，终排就不会出现可避免的滑窗超限；仅当全部剩余候选都破坏窗口时才带 `SLIDING_WINDOW_CAP_UNAVOIDABLE` 原因补满，供给彻底不足时保留结构化缺额（`deficits`）。
+   - 响应同时返回权威名单 `final_recommendation`（含 `final_order`、`deficits`、`overflow_reasons`、`reconciliation_digest`）、兼容字段 `diversity_mix` / `maint_rerank`（与终排同序）以及 `receipt` 回执；同一对账核心与摘要写入 SHA-256 哈希链日志凭证，可经 `GET /api/track/receipt?request_id=...` 逐字对账。
 6. `track_policy_vault`：基于 SQLite WAL `BEGIN IMMEDIATE` 事务乐观锁管理配速配额与维护权重版本（发布与回滚），拒绝陈旧版本号并发提交，变更 `config_hash` 后同步失效下游缓存。
 7. `velodrome_journal`：SHA-256 哈希链排序凭证日志，支持全链篡改核验与 `fsync + os.replace` 原子 JSON 快照导出。
 8. `pace_rank_eval`：离线计算 NDCG@k、MRR 与类内多样性 ILD，显式隔离空正例集合、全负样本桶与空预测集合。
@@ -46,9 +48,10 @@ docker compose up --build
 
 - `GET /healthz`：健康检查与当前生效 `config_hash`
 - `GET /routes`：路由清单
-- `POST /api/track/rank`：完整预约时段精排、配速打散、修板窗过滤与日志落链
+- `POST /api/track/rank`：完整预约时段精排、修板半开窗先行过滤、存活供给配额、临近衰减滑窗终排与日志落链，返回 `final_recommendation` 最终名单与 `receipt` 对账回执
 - `POST /api/track/diversify`：独立配速滑动窗口打散
 - `POST /api/track/maint-filter`：独立半开维护窗过滤与临近衰减重排
+- `GET /api/track/receipt?request_id=...`：回执与哈希链排序凭证的摘要/顺序对账
 - `GET /api/policy/state`：查询当前策略版本、历史与下游缓存状态
 - `POST /api/policy/publish`：乐观锁发布新策略版本
 - `POST /api/policy/rollback`：乐观锁回滚至历史策略版本

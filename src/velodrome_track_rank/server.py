@@ -8,7 +8,7 @@ import sys
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from velodrome_track_rank.rank_orchestrator import (
     OrchestratorRequestError,
@@ -21,6 +21,7 @@ ROUTE_MANIFEST: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/track/rank", "summary": "End-to-end slot scoring, mixing, and maint filter"},
     {"method": "POST", "path": "/api/track/diversify", "summary": "Sliding-window pace diversity mixer"},
     {"method": "POST", "path": "/api/track/maint-filter", "summary": "Half-open plank maintenance filter & decay rerank"},
+    {"method": "GET", "path": "/api/track/receipt", "summary": "Reconcile a rank receipt with its hash-chained journal voucher"},
     {"method": "GET", "path": "/api/policy/state", "summary": "Active policy version, history, and cache state"},
     {"method": "POST", "path": "/api/policy/publish", "summary": "Optimistic-locked policy publish"},
     {"method": "POST", "path": "/api/policy/rollback", "summary": "Optimistic-locked policy rollback"},
@@ -88,6 +89,15 @@ def make_handler_class(orchestrator: VelodromeRankOrchestrator) -> type[BaseHTTP
                     return
                 if path == "/api/journal/chain":
                     self._send_json(HTTPStatus.OK, orchestrator.get_journal_chain())
+                    return
+                if path == "/api/track/receipt":
+                    query = parse_qs(urlparse(self.path).query)
+                    request_id = str(query.get("request_id", [""])[0]).strip()
+                    if not request_id:
+                        raise OrchestratorRequestError(
+                            "MISSING_REQUEST_ID", "request_id query parameter is required"
+                        )
+                    self._send_json(HTTPStatus.OK, orchestrator.reconcile_receipt(request_id))
                     return
                 self._send_json(
                     HTTPStatus.NOT_FOUND,

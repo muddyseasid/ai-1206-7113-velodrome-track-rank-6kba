@@ -12,6 +12,7 @@ from velodrome_track_rank.cadence_div_mixer.contracts import MixedSlotItem
 from .contracts import (
     BatchRerankItem,
     MaintFilterError,
+    MaintFilterOutcome,
     MaintRerankResult,
     MaintWindow,
     RerankedTrackSlot,
@@ -89,6 +90,69 @@ class PlankMaintRerankService:
             else:
                 raise MaintFilterError("INVALID_MAINT_ROW", "maintenance window must be a mapping")
         return tuple(parsed)
+
+    def filter_items_by_maint(
+        self,
+        items: Sequence[BatchRerankItem],
+        maint_windows: Sequence[MaintWindow | Mapping[str, Any]],
+        maint_buffer_minutes: int = 0,
+    ) -> MaintFilterOutcome:
+        """Filter ALL candidates through strict half-open maintenance windows before quotas.
+
+        This is the mandated first stage of the corrected rank pipeline: every candidate
+        is classified against the effective (buffer-expanded) half-open windows, and only
+        survivors are handed to quota allocation / sliding-window mixing. The exclusion
+        records use the same reason vocabulary as :meth:`rerank_single` so receipts and
+        audit ledgers reconcile.
+        """
+        if maint_buffer_minutes < 0:
+            raise MaintFilterError("INVALID_BUFFER_MINUTES", "maint_buffer_minutes must be >= 0")
+
+        windows = self.coerce_windows(maint_windows)
+        survivors: list[BatchRerankItem] = []
+        excluded: list[dict[str, Any]] = []
+
+        for item in items:
+            if not item.valid_mask:
+                continue
+            if item.start_min < 0 or item.end_min > 1440 or item.start_min >= item.end_min:
+                excluded.append(
+                    {
+                        "slot_id": item.slot_id,
+                        "reason": "INVALID_SLOT_INTERVAL",
+                        "window_id": "",
+                    }
+                )
+                continue
+
+            collision = self._find_maint_collision(
+                slot_start=item.start_min,
+                slot_end=item.end_min,
+                slot_zone=item.zone,
+                windows=windows,
+                buffer_min=maint_buffer_minutes,
+            )
+            if collision is not None:
+                excluded.append(
+                    {
+                        "slot_id": item.slot_id,
+                        "reason": f"MAINT_WINDOW_OVERLAP:{collision.activity}",
+                        "window_id": collision.window_id,
+                        "maint_interval": [collision.start_min, collision.end_min],
+                        "effective_interval": [
+                            max(0, collision.start_min - maint_buffer_minutes),
+                            min(1440, collision.end_min + maint_buffer_minutes),
+                        ],
+                    }
+                )
+                continue
+            survivors.append(item)
+
+        return MaintFilterOutcome(
+            survivors=tuple(survivors),
+            excluded_slots=tuple(excluded),
+            windows=windows,
+        )
 
     def rerank_mixed_slots(
         self,

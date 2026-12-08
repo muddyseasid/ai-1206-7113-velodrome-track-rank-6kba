@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from decimal import Decimal
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 from velodrome_track_rank.bank_safety_ranker.contracts import RankedTrackSlot
 
@@ -66,6 +66,88 @@ def _max_consecutive_run(groups: Sequence[str]) -> int:
         else:
             current = 1
     return best
+
+
+def sliding_window_strict_ok(
+    chosen_groups: Sequence[str],
+    group: str,
+    sliding_window_size: int,
+    max_consecutive_same_group: int,
+) -> bool:
+    """Return True when placing ``group`` next keeps the sliding-window cap satisfied.
+
+    Mirrors the mixer's strict feasibility predicate: the group must not repeat inside
+    the last ``sliding_window_size - 1`` picks and must not extend a same-group tail
+    beyond ``max_consecutive_same_group``.
+    """
+    recent_window = chosen_groups[-(sliding_window_size - 1) :] if sliding_window_size > 1 else []
+    same_in_window = sum(1 for g in recent_window if g == group)
+    consecutive_tail = 0
+    for prev_g in reversed(chosen_groups):
+        if prev_g == group:
+            consecutive_tail += 1
+        else:
+            break
+    return (
+        consecutive_tail < max_consecutive_same_group
+        and same_in_window < max_consecutive_same_group
+    )
+
+
+def reconcile_supply_capacities(
+    base_quotas: Mapping[str, int],
+    supply_by_group: Mapping[str, int],
+    effective_k: int,
+    proportions: Mapping[str, float],
+) -> tuple[dict[str, int], tuple[str, ...], tuple[dict[str, Any], ...]]:
+    """Cap Hamilton quotas at real filtered supply and redistribute shortfalls.
+
+    Returns the adjusted quotas, human/audit notes, and structured per-group shortfall
+    records ``{pace_group, target_quota, available_supply, short}``. The adjusted quota
+    sum is always ``min(effective_k, total_supply)``.
+    """
+    adjusted = dict(base_quotas)
+    notes: list[str] = []
+    shortfalls: list[dict[str, Any]] = []
+    deficit = 0
+    for group, quota in list(adjusted.items()):
+        supply = int(supply_by_group.get(group, 0))
+        if supply < quota:
+            short = quota - supply
+            adjusted[group] = supply
+            deficit += short
+            notes.append(f"SUPPLY_SHORTFALL:{group}:{supply}<{quota}")
+            shortfalls.append(
+                {
+                    "pace_group": group,
+                    "target_quota": int(quota),
+                    "available_supply": supply,
+                    "short": int(short),
+                }
+            )
+
+    while deficit > 0:
+        receivers = [
+            g for g in adjusted
+            if int(supply_by_group.get(g, 0)) > adjusted[g]
+        ]
+        if not receivers:
+            break
+        receivers.sort(key=lambda g: (-float(proportions.get(g, 0.0)), g))
+        for g in receivers:
+            if deficit == 0:
+                break
+            if int(supply_by_group.get(g, 0)) > adjusted[g]:
+                adjusted[g] += 1
+                deficit -= 1
+
+    if sum(adjusted.values()) != effective_k and sum(supply_by_group.values()) >= effective_k:
+        notes.append(f"TOTAL_CAPACITY_BOUND:{sum(adjusted.values())}!={effective_k}")
+    elif sum(adjusted.values()) < effective_k:
+        notes.append(
+            f"TOTAL_SUPPLY_SHORTFALL:{sum(adjusted.values())}<{effective_k}"
+        )
+    return adjusted, tuple(notes), tuple(shortfalls)
 
 
 class CadenceDiversityMixerService:
@@ -143,15 +225,14 @@ class CadenceDiversityMixerService:
                     continue
                 cand = pool[idx]
                 same_in_window = sum(1 for g in recent_window if g == group)
-                consecutive_tail = 0
-                for prev_g in reversed(chosen_groups):
-                    if prev_g == group:
-                        consecutive_tail += 1
-                    else:
-                        break
                 # Penalize slight repetition softly while enforcing hard window cap when feasible
                 adj_score = cand.calibrated_prob - 0.015 * same_in_window
-                if consecutive_tail < max_consecutive_same_group and same_in_window < max_consecutive_same_group:
+                if sliding_window_strict_ok(
+                    chosen_groups,
+                    group,
+                    sliding_window_size,
+                    max_consecutive_same_group,
+                ):
                     strict_candidates.append((adj_score, cand))
                 else:
                     relaxed_candidates.append((adj_score, cand))
@@ -232,32 +313,11 @@ class CadenceDiversityMixerService:
         effective_k: int,
         proportions: Mapping[str, float],
     ) -> tuple[dict[str, int], tuple[str, ...]]:
-        adjusted = dict(base_quotas)
-        notes: list[str] = []
-        deficit = 0
-        for group, quota in list(adjusted.items()):
-            supply = len(by_group.get(group, ()))
-            if supply < quota:
-                short = quota - supply
-                adjusted[group] = supply
-                deficit += short
-                notes.append(f"SUPPLY_SHORTFALL:{group}:{supply}<{quota}")
-
-        while deficit > 0:
-            receivers = [
-                g for g in adjusted
-                if len(by_group.get(g, ())) > adjusted[g]
-            ]
-            if not receivers:
-                break
-            receivers.sort(key=lambda g: (-float(proportions.get(g, 0.0)), g))
-            for g in receivers:
-                if deficit == 0:
-                    break
-                if len(by_group[g]) > adjusted[g]:
-                    adjusted[g] += 1
-                    deficit -= 1
-
-        if sum(adjusted.values()) != effective_k:
-            notes.append(f"TOTAL_CAPACITY_BOUND:{sum(adjusted.values())}!={effective_k}")
-        return adjusted, tuple(notes)
+        supply_by_group = {group: len(pool) for group, pool in by_group.items()}
+        adjusted, notes, _shortfalls = reconcile_supply_capacities(
+            base_quotas=base_quotas,
+            supply_by_group=supply_by_group,
+            effective_k=effective_k,
+            proportions=proportions,
+        )
+        return adjusted, notes

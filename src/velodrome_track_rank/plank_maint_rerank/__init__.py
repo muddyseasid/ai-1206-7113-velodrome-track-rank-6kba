@@ -3,6 +3,7 @@
 from .contracts import (
     BatchRerankItem,
     MaintFilterError,
+    MaintFilterOutcome,
     MaintRerankResult,
     MaintWindow,
     RerankedTrackSlot,
@@ -16,6 +17,7 @@ from .service import (
 __all__ = [
     "BatchRerankItem",
     "MaintFilterError",
+    "MaintFilterOutcome",
     "MaintRerankCache",
     "MaintRerankResult",
     "MaintWindow",

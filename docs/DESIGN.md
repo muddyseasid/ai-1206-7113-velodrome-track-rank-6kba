@@ -15,6 +15,7 @@
 | `bank_safety_ranker` | 极值平移 LogSumExp 校准与自由能 OOD 拒识 | `POST /api/track/rank` | `src/velodrome_track_rank/bank_safety_ranker/service.py` | `tests/test_bank_safety_ranker.py` |
 | `cadence_div_mixer` | 滑动窗口配速打散与最大余额配额守恒 | `POST /api/track/diversify` | `src/velodrome_track_rank/cadence_div_mixer/service.py` | `tests/test_cadence_div_mixer.py` |
 | `plank_maint_rerank` | 半开维护窗剔除与批不变性临近衰减重排 | `POST /api/track/maint-filter` | `src/velodrome_track_rank/plank_maint_rerank/service.py` | `tests/test_plank_maint_rerank.py` |
+| `final_recommendation` | 修板先行过滤后的存活配额、衰减滑窗终排与回执/凭证对账 | `POST /api/track/rank`、`GET /api/track/receipt` | `src/velodrome_track_rank/final_recommendation/service.py` | `tests/test_final_recommendation.py` |
 | `track_policy_vault` | WAL `BEGIN IMMEDIATE` 乐观锁策略发布与缓存广播 | `POST /api/policy/publish` / `rollback` | `src/velodrome_track_rank/track_policy_vault/service.py` | `tests/test_track_policy_vault.py` |
 | `velodrome_journal` | SHA-256 哈希链审计日志与原子 JSON 导出 | `GET /api/journal/chain` | `src/velodrome_track_rank/velodrome_journal/service.py` | `tests/test_velodrome_journal.py` |
 | `pace_rank_eval` | NDCG@k、MRR、ILD 离线评测与空桶防护 | `POST /api/eval/rank` / `CLI eval` | `src/velodrome_track_rank/pace_rank_eval/service.py` | `tests/test_pace_rank_eval.py` |
@@ -27,6 +28,7 @@
 | 极端打分 `±500` 与域外噪声输入 | `exp()` 溢出产生 `NaN/Inf`，噪声骑手获高置信放行 | 局部极值平移 `LogSumExp` + 温度缩放，联合 Helmholtz 自由能阈值触发 OOD 拒识 | `src/velodrome_track_rank/bank_safety_ranker/service.py` | `tests/test_bank_safety_ranker.py` |
 | 配速配额四舍五入尾差 | 冲刺/追逐/耐力组配额合计偏离目标 `top_k` | 使用 `Decimal` 精度 Hamilton 最大余额法补齐余数并校验总和恒等 | `src/velodrome_track_rank/cadence_div_mixer/service.py` | `tests/test_cadence_div_mixer.py` |
 | 修板维护窗整点交界碰撞 | 闭区间判定误杀紧邻修板前后的合法训练时段 | 强制半开区间 `[start_min, end_min)`，以 `a < d and c < b` 判定相交 | `src/velodrome_track_rank/plank_maint_rerank/service.py` | `tests/test_plank_maint_rerank.py` |
+| 修板窗先挡住高分时段后“先混排后剔除再按分重排” | 被挡槽位占用配额产生缺额，衰减重排打散既有滑窗顺序，终排出现可避免的同组连续 | 所有候选先过半开窗过滤，再按存活供给做 Hamilton 配额；衰减分驱动的滑窗贪心严格优先跨组补位，不可避免超限与缺额结构化留痕，回执摘要与哈希链凭证同核对账 | `src/velodrome_track_rank/final_recommendation/service.py`、`src/velodrome_track_rank/rank_orchestrator.py` | `tests/test_final_recommendation.py` |
 | 混长短拼批填充污染单条排序 | 填充虚拟槽位参与批内归一化或排序拉偏得分 | 逐层传递 `valid_mask`，仅做单请求局部衰减加权，单条与混批差值 `< 1e-6` | `src/velodrome_track_rank/plank_maint_rerank/service.py` | `tests/test_plank_maint_rerank.py` |
 | 并发换版覆盖与陈旧缓存复用 | 后写请求覆盖新策略，下游仍读取旧版本得分缓存 | SQLite WAL `BEGIN IMMEDIATE` 校验 `expected_version`，提交后广播新 `config_hash` 失效三处缓存 | `src/velodrome_track_rank/track_policy_vault/service.py` | `tests/test_track_policy_vault.py` |
 | 空正例与全负样本评测除零 | `IDCG=0` 引发 `ZeroDivisionError` 或误报高分 | 显式划分空正例、全负例与空预测桶并从分母剔除未定义查询 | `src/velodrome_track_rank/pace_rank_eval/service.py` | `tests/test_pace_rank_eval.py` |
@@ -36,6 +38,7 @@
 - **依赖有向无环（DAG）**：所有业务子包均物理隔离，跨模块仅经由公开 `contracts.py` / `service.py` / `__init__.py` 门面衔接，不存在反向循环依赖与穿透导入。
 - **版本单调与缓存协同**：策略发布与回滚均推进单调递增版本号并生成规范化 SHA-256 `config_hash`，同步清理 `bank_safety_ranker`、`plank_maint_rerank` 与 `velodrome_journal` 的历史缓存条目。
 - **确定性与批不变性**：同输入、同策略快照与同维护窗下，单条推理与任意长度混合填充批量推理产生逐元素一致的终排顺序与分值；决策日志链支持全链路哈希复核与原子文件替换导出。
+- **终排对账不变式**：`/api/track/rank` 的 `final_recommendation.final_order`、`diversity_mix.items` 与 `maint_rerank.kept_slots` 三者逐槽一致；回执 `receipt` 与日志凭证 payload 中的 `reconciliation` 核心及 `reconciliation_digest` 完全相同，且终排中每条滑窗超限都对应一条 `overflow_reasons`，每个未补满位置都对应 `deficits` 记录。
 
 ## 5. 当前范围与运行边界
 

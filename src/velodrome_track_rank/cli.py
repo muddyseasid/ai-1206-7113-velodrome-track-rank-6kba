@@ -54,11 +54,19 @@ def _run_demo(args: argparse.Namespace) -> int:
             pipeline_outputs.append(
                 {
                     "rider_id": rider_profile.rider_id,
+                    "request_id": res["request_id"],
                     "ood_rejected": res["ranking"]["ood_rejected"],
                     "quota_sum_conserved": res["diversity_mix"]["quota_sum_conserved"],
                     "max_consecutive_run": res["diversity_mix"]["max_consecutive_run"],
+                    "final_order": res["final_recommendation"]["final_order"],
+                    "final_groups": res["final_recommendation"]["final_groups"],
                     "kept_slots": [s["slot_id"] for s in res["maint_rerank"]["kept_slots"]],
+                    "deficit_count": res["final_recommendation"]["deficit_count"],
+                    "deficits": res["final_recommendation"]["deficits"],
+                    "overflow_count": res["final_recommendation"]["overflow_count"],
+                    "overflow_reasons": res["final_recommendation"]["overflow_reasons"],
                     "excluded_slots": res["maint_rerank"]["excluded_slots"],
+                    "reconciliation_digest": res["receipt"]["reconciliation_digest"],
                     "journal_head": res["journal_entry"]["entry_hash"][:16],
                 }
             )
